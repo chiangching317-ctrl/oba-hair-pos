@@ -39,7 +39,42 @@ function payrollMonthDisplay(monthValue=payrollCurrentMonth()){
   return match?`${Number(match[1])} 年 ${Number(match[2])} 月`:String(monthValue||'本月');
 }
 function isPayrollAuthorityViewer(){return ['boss','owner-control'].includes(window.OBA_ACCESS_SESSION?.kind||'');}
-function payrollModelNumber(value){const n=Number(value||0);return Number.isFinite(n)?Math.round(n):0;}
+// Decimal arithmetic is used for validation, never rounded display values or tolerances.
+// No dependencies, network or persistent storage. BigInt values never enter Page Models.
+function payrollDecimal(value){
+  if(!['number','string'].includes(typeof value)||String(value).trim()===''||!Number.isFinite(Number(value)))throw Error('INVALID_PAYROLL_AMOUNT');
+  const match=String(value).trim().match(/^([+-]?)(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/i);
+  if(!match)throw Error('INVALID_PAYROLL_AMOUNT');
+  const exponent=Number(match[4]||0),fraction=match[3]||'';
+  if(Math.abs(exponent)>100||(match[2]+fraction).length>256)throw Error('UNSUPPORTED_PAYROLL_PRECISION');
+  let units=BigInt(match[2]+fraction)*(match[1]==='-'?-1n:1n),scale=fraction.length-exponent;
+  if(scale<0){units*=10n**BigInt(-scale);scale=0;}
+  while(scale&&units%10n===0n){units/=10n;scale--;}
+  return {units,scale};
+}
+function payrollDecimalText(d){
+  const negative=d.units<0n,raw=(negative?-d.units:d.units).toString().padStart(d.scale+1,'0');
+  return (negative?'-':'')+(d.scale?raw.slice(0,-d.scale)+'.'+raw.slice(-d.scale):raw);
+}
+function payrollDecimalAdd(values){
+  const ds=values.map(v=>payrollDecimal(v)),scale=Math.max(0,...ds.map(d=>d.scale));
+  return payrollDecimalText({units:ds.reduce((sum,d)=>sum+d.units*10n**BigInt(scale-d.scale),0n),scale});
+}
+function payrollDecimalNegate(value){const d=payrollDecimal(value);return payrollDecimalText({...d,units:-d.units});}
+function payrollDecimalProduct(a,b){const x=payrollDecimal(a),y=payrollDecimal(b);return payrollDecimalText({units:x.units*y.units,scale:x.scale+y.scale});}
+function payrollAmountEqual(a,b){try{return payrollDecimal(a).units===payrollDecimal(b).units&&payrollDecimal(a).scale===payrollDecimal(b).scale;}catch{return false;}}
+function payrollModelNumber(value){
+  // Preserve calculated amounts; counters and manual input policies are unchanged.
+  if(value===undefined||value===null||value==='')return 0;
+  try{const d=payrollDecimal(value),n=Number(payrollDecimalText(d));if(!Number.isFinite(n)||Math.abs(n)>Number.MAX_SAFE_INTEGER||!payrollAmountEqual(n,value))return NaN;return n;}catch{return NaN;}
+}
+function payrollInputNumber(value){const n=Number(value||0);return Number.isFinite(n)?Math.round(n):0;} // Existing integer manual-input policy only.
+function payrollSumAmounts(rows,field){return payrollModelNumber(payrollDecimalAdd(rows.map(row=>row[field])));}
+function payrollProfitAmounts(values){
+  const before=payrollDecimalAdd([values.grossSales,payrollDecimalNegate(values.refunds),payrollDecimalNegate(values.generalExpenses),payrollDecimalNegate(values.staffSalaryCost),payrollDecimalNegate(values.companyInsurance)]);
+  const product=payrollDecimalProduct(before,values.managementShareRate),share=payrollDecimal(product).units<0n?'0':product;
+  return {profitBeforeManagementShare:payrollModelNumber(before),managementShare:payrollModelNumber(share),finalProfit:payrollModelNumber(payrollDecimalAdd([before,payrollDecimalNegate(share)]))};
+}
 function payrollNetSales(values={}){
   const gross=values?.grossSales??values?.gross_sales;
   return payrollModelNumber(gross)-payrollModelNumber(values?.refunds);
@@ -64,18 +99,25 @@ function payrollRoleCapabilities(model=OBA_PAYROLL.pageModel){
   const blockedSource=['loading','conflict','local-review','error'].includes(model?.source||'');
   return {boss,owner,staff,authorityReady,draftReady,staffSynced,canEditDraft:!OBA_PAYROLL.busy&&!recoveryOnly&&!blockedSource&&!closed&&!boss&&(owner||staff),canSync:!closed&&!boss&&draftReady,canPreview:!boss&&(authorityReady||staffSynced),canClose:!closed&&!boss&&(authorityReady||staffSynced)&&!!OBA_PAYROLL.previewContext,canReopen:!boss&&(authorityReady&&closed||recoveryReopenReady||staffSynced)};
 }
-function payrollConsistency(totals,employees,expenses=[]){
-  const salarySum=(employees||[]).reduce((sum,row)=>sum+payrollModelNumber(row.actualSalary),0);
-  const reportedSalary=payrollModelNumber(totals?.staffSalaryCost);
-  const expectedProfit=payrollModelNumber(totals?.grossSales)-payrollModelNumber(totals?.refunds)-payrollModelNumber(totals?.generalExpenses)-reportedSalary-payrollModelNumber(totals?.companyInsurance)-payrollModelNumber(totals?.managementShare);
-  const reportedProfit=payrollModelNumber(totals?.finalProfit);
-  const expenseGeneral=(expenses||[]).filter(row=>String(row.category||'')!=='公司負擔保險').reduce((sum,row)=>sum+payrollModelNumber(row.amount),0);
-  const expenseInsurance=(expenses||[]).filter(row=>String(row.category||'')==='公司負擔保險').reduce((sum,row)=>sum+payrollModelNumber(row.amount),0);
-  const errors=[];
-  if(salarySum!==reportedSalary)errors.push(`員工實發合計 ${salarySum} 與摘要 ${reportedSalary} 不一致`);
-  if(expectedProfit!==reportedProfit)errors.push(`損益公式結果 ${expectedProfit} 與摘要 ${reportedProfit} 不一致`);
-  if(expenseGeneral!==payrollModelNumber(totals?.generalExpenses)||expenseInsurance!==payrollModelNumber(totals?.companyInsurance))errors.push('支出明細與支出摘要不一致');
-  return {valid:errors.length===0,errors,employeeSalarySum:salarySum,reportedStaffSalaryCost:reportedSalary,calculatedFinalProfit:expectedProfit,reportedFinalProfit:reportedProfit};
+function payrollConsistency(totals,employees,expenses){
+  const errors=[],invalid=()=>({valid:false,errors:['薪資損益原始資料缺漏或精度無法安全處理'],employeeSalarySum:null,reportedStaffSalaryCost:null,calculatedFinalProfit:null,reportedFinalProfit:null});
+  try{
+    const required=['grossSales','refunds','generalExpenses','staffSalaryCost','companyInsurance','managementShare','finalProfit','profitBeforeManagementShare','managementShareRate'];
+    if(!totals||!Array.isArray(employees)||!Array.isArray(expenses)||!required.every(k=>Number.isFinite(payrollModelNumber(totals[k]))&&totals[k]!==null&&totals[k]!==undefined&&totals[k]!==''))return invalid();
+    if(!employees.every(r=>r&&r.actualSalary!==null&&r.actualSalary!==undefined&&r.actualSalary!==''&&Number.isFinite(payrollModelNumber(r.actualSalary)))||!expenses.every(r=>r&&r.amount!==null&&r.amount!==undefined&&r.amount!==''&&Number.isFinite(payrollModelNumber(r.amount))))return invalid();
+    const salarySum=payrollDecimalAdd(employees.map(r=>r.actualSalary)),reportedSalary=totals.staffSalaryCost;
+    const before=payrollDecimalAdd([totals.grossSales,payrollDecimalNegate(totals.refunds),payrollDecimalNegate(totals.generalExpenses),payrollDecimalNegate(reportedSalary),payrollDecimalNegate(totals.companyInsurance)]);
+    const expectedProfit=payrollDecimalAdd([before,payrollDecimalNegate(totals.managementShare)]),reportedProfit=totals.finalProfit;
+    const expenseGeneral=payrollDecimalAdd(expenses.filter(r=>String(r.category||'')!=='公司負擔保險').map(r=>r.amount));
+    const expenseInsurance=payrollDecimalAdd(expenses.filter(r=>String(r.category||'')==='公司負擔保險').map(r=>r.amount));
+    if(!payrollAmountEqual(salarySum,reportedSalary))errors.push(`員工實發合計 ${salarySum} 與摘要 ${reportedSalary} 不一致`);
+    if(!payrollAmountEqual(before,totals.profitBeforeManagementShare))errors.push('分潤前損益與摘要不一致');
+    if(!payrollAmountEqual(expectedProfit,reportedProfit))errors.push(`損益公式結果 ${expectedProfit} 與摘要 ${reportedProfit} 不一致`);
+    if(!payrollAmountEqual(expenseGeneral,totals.generalExpenses)||!payrollAmountEqual(expenseInsurance,totals.companyInsurance))errors.push('支出明細與支出摘要不一致');
+    const rate=Number(totals.managementShareRate);
+    if(rate<0||rate>1||!payrollAmountEqual(payrollProfitAmounts(totals).managementShare,totals.managementShare))errors.push('管理分潤與既有比例公式不一致');
+    return {valid:errors.length===0,errors,employeeSalarySum:payrollModelNumber(salarySum),reportedStaffSalaryCost:payrollModelNumber(reportedSalary),calculatedFinalProfit:payrollModelNumber(expectedProfit),reportedFinalProfit:payrollModelNumber(reportedProfit)};
+  }catch{return invalid();}
 }
 function payrollSyncEvidence(model){
   const month=String(model?.month||'');
@@ -134,10 +176,10 @@ function payrollTodaySummary(expenses){
   return {sales,refunds:refundTotal,expenses:expenseTotal,salary,netBeforeSalary:sales-expenseTotal,netAfterSalary:sales-expenseTotal-salary};
 }
 function payrollRecalculateExpenseModel(authorityModel,expenses,source){
-  const rows=(expenses||[]).map(payrollNormalizeExpense),generalExpenses=rows.filter(row=>row.category!=='公司負擔保險').reduce((sum,row)=>sum+row.amount,0),companyInsurance=rows.filter(row=>row.category==='公司負擔保險').reduce((sum,row)=>sum+row.amount,0),baseTotals={...(authorityModel.totals||{}),generalExpenses,companyInsurance};
-  const profitBeforeManagementShare=payrollModelNumber(baseTotals.grossSales)-payrollModelNumber(baseTotals.refunds)-generalExpenses-payrollModelNumber(baseTotals.staffSalaryCost)-companyInsurance,rate=Math.max(0,Math.min(1,Number(baseTotals.managementShareRate||0))),managementShare=Math.max(0,Math.round(profitBeforeManagementShare*rate)),finalProfit=profitBeforeManagementShare-managementShare;
+  const rows=(expenses||[]).map(payrollNormalizeExpense),generalExpenses=payrollSumAmounts(rows.filter(row=>row.category!=='公司負擔保險'),'amount'),companyInsurance=payrollSumAmounts(rows.filter(row=>row.category==='公司負擔保險'),'amount'),baseTotals={...(authorityModel.totals||{}),generalExpenses,companyInsurance};
+  const {profitBeforeManagementShare,managementShare,finalProfit}=payrollProfitAmounts(baseTotals);
   const totals={...baseTotals,profitBeforeManagementShare,managementShare,finalProfit};
-  const employees=(authorityModel.employees||[]).map(row=>{const isJean=String(row.staffName||row.staffId||'').trim().toUpperCase()==='JEAN';return {...row,managementShare:isJean?managementShare:0,monthlyTotal:payrollModelNumber(row.actualSalary)+(isJean?managementShare:0)};});
+  const employees=(authorityModel.employees||[]).map(row=>{const isJean=String(row.staffName||row.staffId||'').trim().toUpperCase()==='JEAN';return {...row,managementShare:isJean?managementShare:0,monthlyTotal:payrollModelNumber(payrollDecimalAdd([row.actualSalary,isJean?managementShare:0]))};});
   const consistency=payrollConsistency(totals,employees,rows);
   return {...authorityModel,source,employees,totals,expenses:rows,expenseSummary:{todayTotal:rows.filter(row=>row.expenseDate===(typeof todayStr==='function'?todayStr():'')).reduce((sum,row)=>sum+row.amount,0),monthTotal:rows.reduce((sum,row)=>sum+row.amount,0),monthCount:rows.length},todaySummary:payrollTodaySummary(rows),draft:source==='draft'?{dirty:true,domains:['expenses'],updatedAt:new Date().toISOString()}:null,consistency,error:consistency.valid?null:{message:'本機支出 recovery 與損益摘要不一致，禁止儲存。',details:consistency.errors},sourceRevision:(authorityModel.sourceRevision||0)+1};
 }
@@ -163,20 +205,21 @@ function buildAuthorityPayrollPageModel(result,revision){
   const employees=(Array.isArray(overview.employees)?overview.employees:[]).map(row=>{
     const isJean=String(row.staffName||row.staffId||'').trim().toUpperCase()==='JEAN';
     const actualSalary=payrollModelNumber(row.actualSalary);
-    return {staffId:String(row.staffId||''),staffName:String(row.staffName||row.staffId||''),orderCount:payrollModelNumber(row.orderCount),performanceTotal:payrollModelNumber(row.performanceTotal),commissionTotal:payrollModelNumber(row.commissionTotal),...redeemSummaryForStaff(row.staffId),guaranteeSalary:payrollModelNumber(row.guaranteeSalary),responsibilityTarget:payrollModelNumber(row.responsibilityTarget),achievementRate:Number(row.achievementRate||0),baseSalary:payrollModelNumber(row.baseSalary),advance:payrollModelNumber(row.advance),materialAdvance:payrollModelNumber(row.materialAdvance),insuranceSelf:payrollModelNumber(row.insuranceSelf),annualBonus:payrollModelNumber(row.annualBonus),actualSalary,managementShare:isJean?managementShare:0,monthlyTotal:actualSalary+(isJean?managementShare:0)};
+    return {staffId:String(row.staffId||''),staffName:String(row.staffName||row.staffId||''),orderCount:payrollModelNumber(row.orderCount),performanceTotal:payrollModelNumber(row.performanceTotal),commissionTotal:payrollModelNumber(row.commissionTotal),...redeemSummaryForStaff(row.staffId),guaranteeSalary:payrollModelNumber(row.guaranteeSalary),responsibilityTarget:payrollModelNumber(row.responsibilityTarget),achievementRate:Number(row.achievementRate||0),baseSalary:payrollModelNumber(row.baseSalary),advance:payrollModelNumber(row.advance),materialAdvance:payrollModelNumber(row.materialAdvance),insuranceSelf:payrollModelNumber(row.insuranceSelf),annualBonus:payrollModelNumber(row.annualBonus),actualSalary,managementShare:isJean?managementShare:0,monthlyTotal:payrollModelNumber(payrollDecimalAdd([actualSalary,isJean?managementShare:0]))};
   });
   const expenses=(Array.isArray(result?.expenses)?result.expenses:[]).map(row=>({expenseId:String(row.expenseId||row.expense_id||''),expenseDate:String(row.expenseDate||row.expense_date||''),category:String(row.category||''),amount:payrollModelNumber(row.amount),note:String(row.note||''),rowVersion:payrollModelNumber(row.rowVersion||row.row_version)}));
-  const totals={employeeCount:payrollModelNumber(overview.employeeCount||employees.length),commissionTotal:employees.reduce((sum,row)=>sum+row.commissionTotal,0),staffSalaryCost:payrollModelNumber(overview.staffSalaryCost),grossSales:payrollModelNumber(overview.grossSales),refunds:payrollModelNumber(overview.refunds),generalExpenses:payrollModelNumber(overview.generalExpenses),companyInsurance:payrollModelNumber(overview.companyInsurance),managementShareRate:Number(overview.managementShareRate||0),profitBeforeManagementShare:payrollModelNumber(overview.profitBeforeManagementShare),managementShare,finalProfit:payrollModelNumber(overview.finalProfit)};
-  const consistency=payrollConsistency(totals,employees,expenses);
+  const totals={employeeCount:payrollModelNumber(overview.employeeCount||employees.length),commissionTotal:payrollSumAmounts(employees,'commissionTotal'),staffSalaryCost:payrollModelNumber(overview.staffSalaryCost),grossSales:payrollModelNumber(overview.grossSales),refunds:payrollModelNumber(overview.refunds),generalExpenses:payrollModelNumber(overview.generalExpenses),companyInsurance:payrollModelNumber(overview.companyInsurance),managementShareRate:Number(overview.managementShareRate||0),profitBeforeManagementShare:payrollModelNumber(overview.profitBeforeManagementShare),managementShare,finalProfit:payrollModelNumber(overview.finalProfit)};
+  const consistency=payrollConsistency(overview,overview.employees,result?.expenses);
   const model={source:consistency.valid?'authority':'error',month,employees,totals,expenses,expenseSummary:{todayTotal:expenses.filter(row=>row.expenseDate===(typeof todayStr==='function'?todayStr():'')).reduce((sum,row)=>sum+row.amount,0),monthTotal:expenses.reduce((sum,row)=>sum+row.amount,0),monthCount:expenses.length},todaySummary:payrollTodaySummary(expenses),period:{status:String(period.status||'not_created'),currentRevision:payrollModelNumber(period.current_revision),closedAt:period.closed_at||null,reopenedAt:period.reopened_at||null},authority:{rawResult:result,previewHash:String(overview.previewHash||''),sourceStateUpdatedAt:String(overview.sourceStateUpdatedAt||''),fetchedAt:new Date().toISOString()},draft:null,conflict:null,recovery:null,consistency,error:consistency.valid?null:{message:'雲端薪資明細與摘要不一致，請重新查詢。',details:consistency.errors},renderedAt:'',sourceRevision:revision};
   model.authority.fingerprint=payrollModelFingerprint(model);return model;
 }
 function buildDraftPayrollPageModel(monthValue,revision){
-  const month=payrollTrialMonth(monthValue), summary=payrollTrialSummary(month), profit=monthlyCompanyProfitBreakdown(month);
+  const month=payrollTrialMonth(monthValue), summary=payrollTrialSummary(month), originalProfit=monthlyCompanyProfitBreakdown(month);
+  const profit={...originalProfit,...payrollProfitAmounts({grossSales:originalProfit.sales,refunds:originalProfit.refunds,generalExpenses:originalProfit.generalExpenses,staffSalaryCost:originalProfit.staffSalaries,companyInsurance:originalProfit.companyInsurance,managementShareRate:originalProfit.managementShareRate})};
   const managementShare=payrollModelNumber(profit.managementShare);
-  const employees=summary.trials.map(row=>{const isJean=String(row.staff.name||row.staff.nickname||row.staff.id||'').trim().toUpperCase()==='JEAN';const actualSalary=payrollModelNumber(row.actualSalary);return {staffId:String(row.staff.id||''),staffName:String(row.staff.name||row.staff.nickname||row.staff.id||''),orderCount:payrollModelNumber(row.orderCount),performanceTotal:payrollModelNumber(row.performanceTotal),commissionTotal:payrollModelNumber(row.commissionTotal),redeemCount:payrollModelNumber(row.redeemCount),redeemSourceTotal:payrollModelNumber(row.redeemSourceTotal),redeemCommissionTotal:payrollModelNumber(row.redeemCommissionTotal),guaranteeSalary:PAYROLL_GUARANTEE,responsibilityTarget:PAYROLL_TARGET,achievementRate:Number(row.achievementRate||0),baseSalary:payrollModelNumber(row.baseSalary),advance:payrollModelNumber(row.advance),materialAdvance:payrollModelNumber(row.materialAdvance),insuranceSelf:payrollModelNumber(row.insurance),annualBonus:payrollModelNumber(row.annualBonus),actualSalary,managementShare:isJean?managementShare:0,monthlyTotal:actualSalary+(isJean?managementShare:0)};});
+  const employees=summary.trials.map(row=>{const isJean=String(row.staff.name||row.staff.nickname||row.staff.id||'').trim().toUpperCase()==='JEAN';const actualSalary=payrollModelNumber(row.actualSalary);return {staffId:String(row.staff.id||''),staffName:String(row.staff.name||row.staff.nickname||row.staff.id||''),orderCount:payrollModelNumber(row.orderCount),performanceTotal:payrollModelNumber(row.performanceTotal),commissionTotal:payrollModelNumber(row.commissionTotal),redeemCount:payrollModelNumber(row.redeemCount),redeemSourceTotal:payrollModelNumber(row.redeemSourceTotal),redeemCommissionTotal:payrollModelNumber(row.redeemCommissionTotal),guaranteeSalary:PAYROLL_GUARANTEE,responsibilityTarget:PAYROLL_TARGET,achievementRate:Number(row.achievementRate||0),baseSalary:payrollModelNumber(row.baseSalary),advance:payrollModelNumber(row.advance),materialAdvance:payrollModelNumber(row.materialAdvance),insuranceSelf:payrollModelNumber(row.insurance),annualBonus:payrollModelNumber(row.annualBonus),actualSalary,managementShare:isJean?managementShare:0,monthlyTotal:payrollModelNumber(payrollDecimalAdd([actualSalary,isJean?managementShare:0]))};});
   const expenses=loadExpenses().filter(row=>String(row.date||'').startsWith(month)).map(row=>({expenseId:String(row.id||''),expenseDate:String(row.date||''),category:String(row.category||''),amount:payrollModelNumber(row.amount),note:String(row.note||'')}));
-  const totals={employeeCount:employees.length,commissionTotal:employees.reduce((sum,row)=>sum+row.commissionTotal,0),staffSalaryCost:payrollModelNumber(profit.staffSalaries),grossSales:payrollModelNumber(profit.sales),refunds:payrollModelNumber(profit.refunds),generalExpenses:payrollModelNumber(profit.generalExpenses),companyInsurance:payrollModelNumber(profit.companyInsurance),managementShareRate:Number(profit.managementShareRate||0),profitBeforeManagementShare:payrollModelNumber(profit.profitBeforeManagementShare),managementShare,finalProfit:payrollModelNumber(profit.finalProfit)};
+  const totals={employeeCount:employees.length,commissionTotal:payrollSumAmounts(employees,'commissionTotal'),staffSalaryCost:payrollModelNumber(profit.staffSalaries),grossSales:payrollModelNumber(profit.sales),refunds:payrollModelNumber(profit.refunds),generalExpenses:payrollModelNumber(profit.generalExpenses),companyInsurance:payrollModelNumber(profit.companyInsurance),managementShareRate:Number(profit.managementShareRate||0),profitBeforeManagementShare:payrollModelNumber(profit.profitBeforeManagementShare),managementShare,finalProfit:payrollModelNumber(profit.finalProfit)};
   const consistency=payrollConsistency(totals,employees,expenses);
   const previous=OBA_PAYROLL.pageModel?.month===month?OBA_PAYROLL.pageModel:null;
   return {source:consistency.valid?'draft':'error',month,employees,totals,expenses,expenseSummary:{todayTotal:expenses.filter(row=>row.expenseDate===(typeof todayStr==='function'?todayStr():'')).reduce((sum,row)=>sum+row.amount,0),monthTotal:expenses.reduce((sum,row)=>sum+row.amount,0),monthCount:expenses.length},todaySummary:payrollTodaySummary(expenses),period:previous?.period||{status:'not_created',currentRevision:0},authority:previous?.authority||null,draft:{dirty:true,domains:loadPayrollDraftMeta()[month]?.domains||[],localPayloadFingerprint:payrollPayloadText(),updatedAt:new Date().toISOString()},conflict:null,recovery:null,consistency,error:consistency.valid?null:{message:'本機薪資明細與摘要不一致，禁止儲存。',details:consistency.errors},renderedAt:'',sourceRevision:revision};
@@ -194,7 +237,7 @@ function shouldPreservePayrollAuthorityView(){
 function mirrorPayrollManualInputs(model){
   const month=model.month;
   const inputs=loadPayrollTrialInputs();inputs[month]={};
-  (model.employees||[]).forEach(row=>{inputs[month][String(row.staffId)]={advance:payrollModelNumber(row.advance),materialAdvance:payrollModelNumber(row.materialAdvance),insurance:payrollModelNumber(row.insuranceSelf),annualBonus:payrollModelNumber(row.annualBonus)};});
+  (model.employees||[]).forEach(row=>{inputs[month][String(row.staffId)]={advance:payrollInputNumber(row.advance),materialAdvance:payrollInputNumber(row.materialAdvance),insurance:payrollInputNumber(row.insuranceSelf),annualBonus:payrollInputNumber(row.annualBonus)};});
   savePayrollTrialInputs(inputs);
   const rates=loadJeanManagementShareRates();rates[month]=Number(model.totals?.managementShareRate||0);localStorage.setItem(JEAN_MANAGEMENT_SHARE_RATE_KEY,JSON.stringify(rates));
 }
@@ -356,7 +399,7 @@ function renderPayrollPage(model){
   model.renderedAt=new Date().toISOString();renderPayrollControls(model);
 }
 function payrollPayloadFromModel(model){
-  const month=payrollTrialMonth(model?.month),employeeInputs=(model?.employees||[]).map(row=>({month,staffId:String(row.staffId||''),advance:payrollModelNumber(row.advance),materialAdvance:payrollModelNumber(row.materialAdvance),insurance:payrollModelNumber(row.insuranceSelf),annualBonus:payrollModelNumber(row.annualBonus)})),monthSettings=[{month,managementShareRate:Number(model?.totals?.managementShareRate||0)}];
+  const month=payrollTrialMonth(model?.month),employeeInputs=(model?.employees||[]).map(row=>({month,staffId:String(row.staffId||''),advance:payrollInputNumber(row.advance),materialAdvance:payrollInputNumber(row.materialAdvance),insurance:payrollInputNumber(row.insuranceSelf),annualBonus:payrollInputNumber(row.annualBonus)})),monthSettings=[{month,managementShareRate:Number(model?.totals?.managementShareRate||0)}];
   return {month,categories:[],expenses:[],employeeInputs,monthSettings};
 }
 function payrollLocalPayload(monthValue=payrollCurrentMonth()){
@@ -391,10 +434,10 @@ function payrollStaffReadbackMatches(preview,model){
     if(!id||rows.has(id)||!fields.every(field=>numeric(row[field])))return false;
     rows.set(id,row);
   }
-  if(!model.employees.every(row=>fields.every(field=>rows.has(row.staffId)&&payrollModelNumber(rows.get(row.staffId)[field])===payrollModelNumber(row[field]))))return false;
+  if(!model.employees.every(row=>fields.every(field=>rows.has(row.staffId)&&payrollAmountEqual(rows.get(row.staffId)[field],row[field]))))return false;
   const totals=['grossSales','refunds','generalExpenses','companyInsurance','staffSalaryCost','profitBeforeManagementShare','managementShare','finalProfit'];
-  return totals.every(field=>numeric(preview[field])&&payrollModelNumber(preview[field])===payrollModelNumber(model.totals[field]))
-    &&numeric(preview.managementShareRate)&&Number(preview.managementShareRate)===Number(model.totals.managementShareRate);
+  return totals.every(field=>numeric(preview[field])&&payrollAmountEqual(preview[field],model.totals[field]))
+    &&numeric(preview.managementShareRate)&&payrollAmountEqual(preview.managementShareRate,model.totals.managementShareRate);
 }
 async function syncPayrollLocalToCloud(){
   const model=OBA_PAYROLL.pageModel;
@@ -489,6 +532,7 @@ async function previewFormalPayroll(){
   if(!staff&&(currentModel?.source!=='authority'||currentModel.month!==model.month||currentModel.authority?.fingerprint!==model.authority?.fingerprint||currentModel.consistency?.valid!==true||OBA_PAYROLL.localDraftDirty)){
     payrollStatus('月結前確認期間權威資料狀態已改變，結果未採用；請重新查詢及確認','error');return;
   }
+  if(!payrollConsistency(result.preview,result.preview?.employees,model.expenses).valid){payrollStatus('月結前確認原始金額不一致，系統保持鎖定','error');return;}
   OBA_PAYROLL.preview=result.preview;OBA_PAYROLL.previewContext={month:payrollCurrentMonth(),previewHash:String(result.preview?.previewHash||''),authorityFingerprint:model?.authority?.fingerprint||payrollPayloadText(),createdAt:new Date().toISOString()};renderFormalPreview(result.preview);renderPayrollControls(model);payrollStatus('② 月結內容已確認；資料若改變，系統會要求重新檢查。','saved');
 }
 async function closeFormalPayroll(){
@@ -500,6 +544,7 @@ async function closeFormalPayroll(){
   if(!OBA_PAYROLL.previewContext||OBA_PAYROLL.previewContext.month!==payrollCurrentMonth()||OBA_PAYROLL.previewContext.authorityFingerprint!==expectedFingerprint){payrollStatus('月結前確認已不對應目前權威資料，請重新確認','error');return;}
   if(!staff&&model.authority?.previewHash&&String(OBA_PAYROLL.preview.previewHash||'')!==String(model.authority.previewHash)){payrollStatus('月結前確認資料與目前雲端權威資料不一致，請重新查詢及確認','error');return;}
   if(staff&&OBA_PAYROLL.lastPayload!==payrollPayloadText()){payrollStatus('本機薪資試算已改變，請重新儲存並進行月結前確認','error');return;}
+  if(!payrollConsistency(OBA_PAYROLL.preview,OBA_PAYROLL.preview.employees,model.expenses).valid){payrollStatus('月結原始金額不一致，禁止提交','error');return;}
   if(!confirm(`確定完成 ${payrollCurrentMonth()} 月結？本次會建立不可覆蓋的月結版本。`))return;
   const reason=String(document.getElementById('payrollSettlementReason')?.value||'首次月結').trim();
   OBA_PAYROLL.busy=true; payrollStatus('正在完成本月月結…');
@@ -519,11 +564,25 @@ async function reopenFormalPayroll(){
   OBA_PAYROLL.busy=true; const result=await payrollRpc('oba_payroll_reopen_v1',{p_month:payrollCurrentMonth(),p_reason:reason,p_action_token:OBA_PAYROLL.action.token}); OBA_PAYROLL.busy=false;
   if(!result.ok){payrollStatus(payrollFailure(result),'error');return;} payrollStatus(`已重新開放修改；目前保留月結版本 ${result.currentRevision}`,'saved');OBA_PAYROLL.preview=null;OBA_PAYROLL.previewContext=null;await loadPayrollHistory();if(isPayrollAuthorityViewer())await loadPayrollAuthorityOverview();
 }
+function payrollHistoryAmountPresent(value){
+  return value!==null&&value!==undefined&&String(value).trim()!==''&&Number.isFinite(payrollModelNumber(value));
+}
 function renderPayrollHistory(result,targetId='payrollFormalHistory'){
   const el=document.getElementById(targetId); if(!el)return;
-  const period=result?.period||null, rows=result?.revisions||[];
+  if(!result){el.innerHTML='<div class="note">尚未查詢月結紀錄。</div>';return;}
+  if(!Array.isArray(result.revisions)){el.innerHTML='<div class="error" role="alert">月結歷史資料不完整，金額未顯示，請先核對。</div>';return;}
+  const period=result.period||null,rows=result.revisions;
   const stateText=String(period?.status||'')==='closed'?'已完成月結':'可編輯';
-  el.innerHTML=`<div class="note">本月狀態：${stateText}</div>`+rows.map((r,index)=>`<details><summary>第 ${index+1} 次月結｜${escapeHtml(r.settled_at||'')}｜淨損益 ${money(r.final_profit)}</summary><div class="note">結算人：${escapeHtml(r.settled_by_name||r.settled_by_id||'')}｜營業額 ${money(payrollNetSales(r))}｜退款 ${money(r.refunds)}｜支出 ${money(Number(r.general_expenses||0)+Number(r.company_insurance||0))}｜薪資 ${money(r.staff_salary_cost)}｜管理分潤 ${money(r.jean_management_share)}</div>${(r.employees||[]).map(e=>`<div class="row"><span>${escapeHtml(e.staff_name)}</span><span>實發 ${money(e.actual_salary)}／總領 ${money(e.monthly_total)}</span></div>`).join('')}</details>`).join('');
+  const requiredTotals=['gross_sales','refunds','general_expenses','company_insurance','staff_salary_cost','jean_management_share','final_profit'];
+  const requiredEmployee=['actual_salary','management_share','total_payout'];
+  el.innerHTML=`<div class="note">本月狀態：${stateText}</div>`+rows.map((r,index)=>{
+    const amountsReady=r&&requiredTotals.every(k=>payrollHistoryAmountPresent(r[k]));
+    const employeesReady=Array.isArray(r?.employees)&&payrollHistoryAmountPresent(r?.employee_count)&&Number.isInteger(Number(r.employee_count))&&Number(r.employee_count)===r.employees.length&&r.employees.every(e=>e&&requiredEmployee.every(k=>payrollHistoryAmountPresent(e[k])));
+    if(!amountsReady||!employeesReady)return `<div class="error" role="alert">第 ${index+1} 次月結紀錄資料缺漏或金額無法安全顯示；實發、管理分潤、總領及損益均未以 0 代替，請先核對。</div>`;
+    const expenseTotal=payrollModelNumber(payrollDecimalAdd([r.general_expenses,r.company_insurance]));
+    if(!Number.isFinite(expenseTotal))return `<div class="error" role="alert">第 ${index+1} 次月結紀錄支出精度無法安全顯示，請先核對。</div>`;
+    return `<details><summary>第 ${index+1} 次月結｜${escapeHtml(r.settled_at||'')}｜淨損益 ${money(r.final_profit)}</summary><div class="note">結算人：${escapeHtml(r.settled_by_name||r.settled_by_id||'')}｜營業額 ${money(payrollNetSales(r))}｜退款 ${money(r.refunds)}｜支出 ${money(expenseTotal)}｜薪資 ${money(r.staff_salary_cost)}｜管理分潤 ${money(r.jean_management_share)}</div>${r.employees.map(e=>`<div class="row"><span>${escapeHtml(e.staff_name)}</span><span>實發 ${money(e.actual_salary)}／管理分潤 ${money(e.management_share)}／總領 ${money(e.total_payout)}</span></div>`).join('')}</details>`;
+  }).join('');
 }
 function payrollAuthorityOverviewStatus(text,mode=''){
   const el=document.getElementById('payrollAuthorityStatus');if(!el)return;
